@@ -64,8 +64,11 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
 
   /** Ciphertext format version, authenticated as associated data. Tokens of other versions are rejected. */
   private static final byte FORMAT_VERSION = 2;
+  /** GCM nonce size; 96 bits is the size recommended by NIST SP 800-38D. */
   private static final int IV_SIZE = 12;
+  /** GCM authentication tag size. */
   private static final int TAG_BITS = 128;
+  /** Size of each derived key: AES-256 and a 256-bit HMAC-SHA256 key. */
   private static final int KEY_SIZE = 32;
 
   /** Upper bound for plaintext size, before compression and after decompression. */
@@ -78,7 +81,9 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
   @Autowired
   private UrlCryptoConfiguration configuration;
 
+  /** AES key for the credential and for encrypted URLs. */
   private byte[] encryptionKey;
+  /** HMAC key for pre-signed URL signatures. Never used for encryption. */
   private byte[] macKey;
 
   @PostConstruct
@@ -88,12 +93,15 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
         || configuration.getSharedSecret().getSecretKey().equals("")) {
       secretKey = UUID.randomUUID().toString();
 
+      // Don't log the key itself: anyone who can read the log could forge pre-signed URLs.
       log.warn("The secret key hasn't been configured - using a randomly generated key. "
           + "Pre-Signed-URLs will not remain valid across server restarts");
     } else
       secretKey = configuration.getSharedSecret().getSecretKey();
 
-    // derive independent keys for encryption and HMAC
+    // Derive independent keys for encryption and HMAC from the configured secret. Using one key for
+    // both purposes, as versions before 2.5.0 did, is poor practice. The "v2" labels tie the keys to
+    // the current token format: a future format can derive fresh keys by changing the label.
     byte[] ikm = secretKey.getBytes(StandardCharsets.UTF_8);
     try {
       encryptionKey = hkdf(ikm, "url-crypto-kit v2 encryption");
@@ -104,13 +112,22 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
   }
 
   /**
-   * HKDF-SHA256 (RFC 5869) with an all-zero salt, producing {@link #KEY_SIZE} bytes.
+   * HKDF-SHA256 (RFC 5869) with an all-zero salt, producing {@link #KEY_SIZE} bytes. Implemented by
+   * hand because the JDK's KDF API (javax.crypto.KDF) is final only since Java 25, while the library targets Java 17.
+   *
+   * @param ikm input keying material: the configured secret
+   * @param info context label; different labels yield independent keys
+   * @return the derived key
+   * @throws GeneralSecurityException if HmacSHA256 is unavailable
    */
   private static byte[] hkdf(final byte[] ikm, final String info) throws GeneralSecurityException {
     Mac mac = Mac.getInstance(HMACALGO);
+
+    // Extract: PRK = HMAC(salt, IKM). RFC 5869 allows an all-zero salt of hash length.
     mac.init(new SecretKeySpec(new byte[32], HMACALGO));
     byte[] prk = mac.doFinal(ikm);
 
+    // Expand: T(1) = HMAC(PRK, info || 0x01). One block of 32 bytes is all we need.
     mac.init(new SecretKeySpec(prk, HMACALGO));
     mac.update(info.getBytes(StandardCharsets.UTF_8));
     mac.update((byte) 1);
@@ -141,18 +158,23 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
    * @throws GeneralSecurityException on any crypto-related failure
    */
   private String encrypt(final String plaintext) throws GeneralSecurityException {
+    // Enforce the same limit decrypt() applies, so that every token we issue can be decrypted again.
     byte[] plaintextBytes = plaintext.getBytes(StandardCharsets.UTF_8);
     if (plaintextBytes.length > MAX_PLAINTEXT_SIZE)
       throw new IllegalArgumentException("Plaintext exceeds " + MAX_PLAINTEXT_SIZE + " bytes");
 
+    // Fresh random nonce per message. GCM breaks completely if a nonce is reused under the same key;
+    // with 96 random bits, a collision is negligible for any realistic number of tokens.
     byte[] iv = new byte[IV_SIZE];
     random.nextBytes(iv);
 
+    // Encrypt. The version byte is authenticated as AAD, so it can't be altered either.
     Cipher cipher = Cipher.getInstance(ENCRYPTION_TRANSFORM);
     cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(encryptionKey, AESALGO), new GCMParameterSpec(TAG_BITS, iv));
     cipher.updateAAD(new byte[]{FORMAT_VERSION});
     byte[] encrypted = cipher.doFinal(compress(plaintextBytes));
 
+    // Combine version, IV and ciphertext (the tag is appended to the ciphertext by GCM).
     byte[] result = new byte[1 + IV_SIZE + encrypted.length];
     result[0] = FORMAT_VERSION;
     System.arraycopy(iv, 0, result, 1, IV_SIZE);
@@ -161,6 +183,9 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
     return Base64.getEncoder().encodeToString(result);
   }
 
+  /**
+   * Deflate the given data. Loops until done, so the output may exceed any fixed-size buffer.
+   */
   private static byte[] compress(final byte[] data) {
     Deflater compressor = new Deflater();
     compressor.setInput(data);
@@ -185,10 +210,14 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
    */
   private String decrypt(final String ciphertext) throws GeneralSecurityException {
     try {
+      // Reject what can't be a current-format token: too short for version, IV and tag, or a
+      // different version (e.g. a CBC token issued before 2.5.0).
       byte[] raw = Base64.getDecoder().decode(ciphertext);
       if (raw.length < 1 + IV_SIZE + TAG_BITS / 8 || raw[0] != FORMAT_VERSION)
         throw new GeneralSecurityException("Invalid ciphertext");
 
+      // Decrypt and verify the tag. doFinal() throws AEADBadTagException for any modification
+      // and releases no plaintext in that case, so nothing below ever sees unauthenticated data.
       Cipher cipher = Cipher.getInstance(ENCRYPTION_TRANSFORM);
       cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(encryptionKey, AESALGO),
           new GCMParameterSpec(TAG_BITS, raw, 1, IV_SIZE));
@@ -199,10 +228,20 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
     } catch (GeneralSecurityException e) {
       throw e;
     } catch (RuntimeException | DataFormatException e) {
+      // Malformed Base64, bad lengths etc. must not escape as a different exception type: callers
+      // map exception types to responses, and different responses per failure act as an oracle.
       throw new GeneralSecurityException("Invalid ciphertext", e);
     }
   }
 
+  /**
+   * Inflate the given data, stopping at {@link #MAX_PLAINTEXT_SIZE}. Data is authenticated before
+   * it gets here; the cap is defence in depth against a decompression bomb.
+   *
+   * @param data the deflated data
+   * @return the inflated data
+   * @throws DataFormatException if the data is corrupt, truncated or inflates beyond the cap
+   */
   private static byte[] decompress(final byte[] data) throws DataFormatException {
     Inflater inflater = new Inflater();
     try {
@@ -212,6 +251,8 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
       byte[] buffer = new byte[4096];
       while (!inflater.finished()) {
         int n = inflater.inflate(buffer);
+        // No progress and more input or a dictionary needed: the stream ends prematurely. Without
+        // this check, the loop would spin forever.
         if (n == 0 && (inflater.needsInput() || inflater.needsDictionary()))
           throw new DataFormatException("Truncated data");
         out.write(buffer, 0, n);
@@ -285,17 +326,23 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
     String expires = request.getParameter(UrlCryptoKit.EXPIRES);
     String encryptedCredentials = request.getParameter(UrlCryptoKit.CREDENTIAL);
 
+    // Every failure in here throws the same exception with the same message. A request that fails
+    // in a distinguishable way (different status code, exception or message) gives an attacker an
+    // oracle; versions before 2.5.0 had exactly that (GHSA-f49w-jq3p-j238).
     try {
       if (null == expires || null == encryptedCredentials)
         throw new InvalidSignatureException("The provided signature is invalid");
 
-      // Verify the signature before touching the encrypted credentials.
+      // Verify the signature over path, expiry and encrypted credentials BEFORE decrypting
+      // anything: unauthenticated input must never reach the cipher or the inflater.
       String signature = buildSignature(path, expires, encryptedCredentials);
       if (!signatureMatches(signature, request.getParameter(UrlCryptoKit.SIGNATURE)))
         throw new InvalidSignatureException("The provided signature is invalid");
 
+      // Authentic from here on. The expiry itself is checked in validatePreSignedRequest().
       ZonedDateTime expiryTime = parseExpiryTime(expires);
 
+      // Decrypt authorities: the first line is the username, every further line a granted authority.
       String[] authentication = decrypt(encryptedCredentials).split("\n");
 
       String username = authentication[0];
@@ -310,6 +357,10 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
     }
   }
 
+  /**
+   * Compare signatures in constant time, so response timing doesn't reveal how many leading
+   * characters of a forged signature are correct.
+   */
   private static boolean signatureMatches(final String expected, final String provided) {
     return null != provided
         && MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), provided.getBytes(StandardCharsets.UTF_8));
