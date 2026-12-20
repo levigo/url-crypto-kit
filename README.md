@@ -33,8 +33,11 @@ __neverpile.url-crypto.shared-secret.enabled=true__
 Enable the CryptoKit with a shard secret implementation.  
 This is the only implementation as of now.  
 __neverpile.url-crypto.shared-secret.secret-key=Not#So%Secret__  
-Choose a secret key for the encryption.  
+Choose a secret key for the encryption: a long random value (at least 32 characters). Anyone holding a single
+pre-signed URL can test guesses of this key offline.  
 If omitted, a random secret key will be generated on startup.  
+All nodes that must accept each other's pre-signed URLs or encrypted URLs need the same key and the same major
+token format: tokens issued by versions before 2.5.0 are not accepted by 2.5.0 and later.  
 Please don't copy the example key.  
 __neverpile.url-crypto.pathPatterns=/**__  
 Allows you to define one or multiple URL patterns where the PSU mechanism should be activated on.  

@@ -11,4 +11,8 @@ public class InvalidSignatureException extends AuthenticationException {
   public InvalidSignatureException(final String msg) {
     super(msg);
   }
+
+  public InvalidSignatureException(final String msg, final Throwable cause) {
+    super(msg, cause);
+  }
 }
