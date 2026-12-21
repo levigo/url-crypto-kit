@@ -5,6 +5,8 @@ on:
     branches:
       - master
     paths-ignore:
+      - '.github/**'
+      - '!.github/workflows/continuous-delivery.yml'
       - '**/README.md'
 
 jobs:
@@ -19,7 +21,7 @@ jobs:
       # `installAtEnd` and `deployAtEnd` are only effective with recent version of the corresponding plugins.
       MAVEN_CLI_OPTS: "--batch-mode --errors --fail-at-end --show-version -DinstallAtEnd=true -DdeployAtEnd=true"
     steps:
-    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Bump version and create tag
       id: semanticversion
@@ -27,6 +29,7 @@ jobs:
       with:
         release_branches: 'master'
         github_token: ${{ secrets.GITHUB_TOKEN }}
+        fetch_all_tags: true
 
     - name: Verify and print new build number
       run: |
@@ -38,10 +41,10 @@ jobs:
         fi
 
     - name: Set up JDK 17
-      uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0 v5
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
       with:
-        java-version: 17
         distribution: 'temurin'
+        java-version: '17'
         cache: 'maven'
 
     - name: Prepare maven settings
@@ -71,10 +74,10 @@ jobs:
       run: |
         echo "$GPG_SECRET_KEYS" | base64 --decode | $GPG_EXECUTABLE --import --no-tty --batch --yes
         echo "$GPG_OWNERTRUST" | base64 --decode | $GPG_EXECUTABLE --import-ownertrust --no-tty --batch --yes
-        mvn $MAVEN_CLI_OPTS deploy --settings .maven.xml -Dmaven.test.skip.exec=true -B -U -Prelease
+        mvn $MAVEN_CLI_OPTS deploy --settings .maven.xml -Dmaven.test.skip.exec=true -U -Prelease
 
     - name: create release and upload release asset
-      uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3.0.0
+      uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
       with:
         tag_name: ${{ steps.semanticversion.outputs.new_tag }}
         name: ${{ steps.semanticversion.outputs.new_version }}
@@ -84,7 +87,7 @@ jobs:
           ${{ inputs.releaseFiles }}
 
     - name: Notify developers
-      uses: slackapi/slack-github-action@45a88b9581bfab2566dc881e2cd66d334e621e2c # v3.0.3
+      uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
       if: failure()
       with:
         webhook: ${{ inputs.MATTERMOST_WEBHOOK_URL }}
