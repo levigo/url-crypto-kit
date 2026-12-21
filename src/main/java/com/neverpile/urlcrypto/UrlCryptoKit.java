@@ -17,12 +17,17 @@ public interface UrlCryptoKit {
   String DATE_PATTERN = "yyyyMMddHHmmss";
 
   /**
-   * Generate a pre-signed URL for the given requested URL with the given validity duration.
+   * Generate a pre-signed URL for the given requested URL with the given validity duration. The PSU
+   * carries the user of the current security context. Implementations must refuse to create a PSU
+   * unless that user is authenticated and not anonymous, because whoever holds the PSU is later
+   * treated as that authenticated user.
    * 
    * @param validityDuration the requested validity duration
    * @param requestedUrl the URL
    * @return a pre-signed URL
    * @throws GeneralSecurityException on any crypto-related failure
+   * @throws org.springframework.security.authentication.InsufficientAuthenticationException if the
+   *           current user is missing, anonymous or not authenticated
    */
   String generatePreSignedUrl(Duration validityDuration, String requestedUrl) throws GeneralSecurityException;
 

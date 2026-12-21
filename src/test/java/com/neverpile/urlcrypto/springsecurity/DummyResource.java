@@ -20,6 +20,12 @@ public class DummyResource {
     return auth.getName() + "/" + auth.getAuthorities();
   }
 
+  @GetMapping("public")
+  @PreSignedUrlEnabled
+  public String publicResource() {
+    return "public";
+  }
+
   @GetMapping("baz")
   public String baz() {
     return "baz";

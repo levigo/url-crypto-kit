@@ -27,7 +27,8 @@ public class TestConfiguration {
         .csrf(AbstractHttpConfigurer::disable)
         .httpBasic(Customizer.withDefaults())
         .authorizeHttpRequests(auth -> //
-            auth.requestMatchers("/**").hasRole("USER"));
+            auth.requestMatchers("/public", "/public-files/**").permitAll()
+                .requestMatchers("/**").hasRole("USER"));
     return http.build();
   }
 
