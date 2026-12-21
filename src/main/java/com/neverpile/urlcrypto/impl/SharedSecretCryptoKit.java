@@ -21,6 +21,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.io.ByteArrayOutputStream;
+import java.time.format.DateTimeParseException;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
@@ -28,14 +30,13 @@ import java.util.zip.Inflater;
 import jakarta.annotation.PostConstruct;
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
-import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import jakarta.servlet.http.HttpServletRequest;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.security.authentication.InternalAuthenticationServiceException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -57,12 +58,21 @@ import com.neverpile.urlcrypto.config.UrlCryptoConfiguration;
 public class SharedSecretCryptoKit implements UrlCryptoKit {
   private static final Logger log = LoggerFactory.getLogger(SharedSecretCryptoKit.class);
 
-  private static final String ENCRYPTION_TRANSFORM = "AES/CBC/PKCS5Padding";
+  private static final String ENCRYPTION_TRANSFORM = "AES/GCM/NoPadding";
   private static final String AESALGO = "AES";
   private static final String HMACALGO = "HmacSHA256";
 
-  private static final int IV_SIZE = 16;
-  private static final int KEY_SIZE = 16;
+  /** Ciphertext format version, authenticated as associated data. Tokens of other versions are rejected. */
+  private static final byte FORMAT_VERSION = 2;
+  /** GCM nonce size; 96 bits is the size recommended by NIST SP 800-38D. */
+  private static final int IV_SIZE = 12;
+  /** GCM authentication tag size. */
+  private static final int TAG_BITS = 128;
+  /** Size of each derived key: AES-256 and a 256-bit HMAC-SHA256 key. */
+  private static final int KEY_SIZE = 32;
+
+  /** Upper bound for plaintext size, before compression and after decompression. */
+  static final int MAX_PLAINTEXT_SIZE = 1024 * 1024;
 
   private final DateTimeFormatter pattern = DateTimeFormatter.ofPattern(DATE_PATTERN).withZone(ZoneOffset.UTC);
 
@@ -71,7 +81,10 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
   @Autowired
   private UrlCryptoConfiguration configuration;
 
-  private byte[] keyBytes;
+  /** AES key for the credential and for encrypted URLs. */
+  private byte[] encryptionKey;
+  /** HMAC key for pre-signed URL signatures. Never used for encryption. */
+  private byte[] macKey;
 
   @PostConstruct
   public void init() throws NoSuchAlgorithmException {
@@ -80,16 +93,45 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
         || configuration.getSharedSecret().getSecretKey().equals("")) {
       secretKey = UUID.randomUUID().toString();
 
-      log.warn("The secret key hasn't been configured - using randomly generated key {}. "
-          + "Pre-Signed-URLs will not remain valid across server restarts", secretKey);
+      // Don't log the key itself: anyone who can read the log could forge pre-signed URLs.
+      log.warn("The secret key hasn't been configured - using a randomly generated key. "
+          + "Pre-Signed-URLs will not remain valid across server restarts");
     } else
       secretKey = configuration.getSharedSecret().getSecretKey();
 
-    // hash secret key into bytes used for encryption and HMAC.
-    keyBytes = new byte[KEY_SIZE];
-    MessageDigest md = MessageDigest.getInstance("SHA-256");
-    md.update(secretKey.getBytes(StandardCharsets.UTF_8));
-    System.arraycopy(md.digest(), 0, keyBytes, 0, keyBytes.length);
+    // Derive independent keys for encryption and HMAC from the configured secret. Using one key for
+    // both purposes, as versions before 2.5.0 did, is poor practice. The "v2" labels tie the keys to
+    // the current token format: a future format can derive fresh keys by changing the label.
+    byte[] ikm = secretKey.getBytes(StandardCharsets.UTF_8);
+    try {
+      encryptionKey = hkdf(ikm, "url-crypto-kit v2 encryption");
+      macKey = hkdf(ikm, "url-crypto-kit v2 mac");
+    } catch (GeneralSecurityException e) {
+      throw new IllegalStateException("Can't derive keys", e);
+    }
+  }
+
+  /**
+   * HKDF-SHA256 (RFC 5869) with an all-zero salt, producing {@link #KEY_SIZE} bytes. Implemented by
+   * hand because the JDK's KDF API (javax.crypto.KDF) is final only since Java 25, while the library targets Java 17.
+   *
+   * @param ikm input keying material: the configured secret
+   * @param info context label; different labels yield independent keys
+   * @return the derived key
+   * @throws GeneralSecurityException if HmacSHA256 is unavailable
+   */
+  private static byte[] hkdf(final byte[] ikm, final String info) throws GeneralSecurityException {
+    Mac mac = Mac.getInstance(HMACALGO);
+
+    // Extract: PRK = HMAC(salt, IKM). RFC 5869 allows an all-zero salt of hash length.
+    mac.init(new SecretKeySpec(new byte[32], HMACALGO));
+    byte[] prk = mac.doFinal(ikm);
+
+    // Expand: T(1) = HMAC(PRK, info || 0x01). One block of 32 bytes is all we need.
+    mac.init(new SecretKeySpec(prk, HMACALGO));
+    mac.update(info.getBytes(StandardCharsets.UTF_8));
+    mac.update((byte) 1);
+    return Arrays.copyOf(mac.doFinal(), KEY_SIZE);
   }
 
   /**
@@ -101,108 +143,127 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
    */
   private String buildSignature(final String... parts) throws GeneralSecurityException {
     Mac hmac = Mac.getInstance(HMACALGO);
-    Key secretKey = new SecretKeySpec(keyBytes, HMACALGO);
+    Key secretKey = new SecretKeySpec(macKey, HMACALGO);
     hmac.init(secretKey);
 
     return new String(Hex.encode(hmac.doFinal(String.join("", parts).getBytes(StandardCharsets.UTF_8))));
   }
 
   /**
-   * Takes a String and encrypts it using AES/CBC/PKCS5PADDING as transformation
+   * Compress and encrypt a String using AES-GCM. The result is
+   * <code>base64(version || iv || ciphertext || tag)</code>.
    *
    * @param plaintext the plaintext to encrypt
    * @return the ciphertext
    * @throws GeneralSecurityException on any crypto-related failure
    */
   private String encrypt(final String plaintext) throws GeneralSecurityException {
-    byte[] plaintextBytes = compress(plaintext.getBytes(StandardCharsets.UTF_8));
+    // Enforce the same limit decrypt() applies, so that every token we issue can be decrypted again.
+    byte[] plaintextBytes = plaintext.getBytes(StandardCharsets.UTF_8);
+    if (plaintextBytes.length > MAX_PLAINTEXT_SIZE)
+      throw new IllegalArgumentException("Plaintext exceeds " + MAX_PLAINTEXT_SIZE + " bytes");
 
-    Key secretKeySpec = new SecretKeySpec(keyBytes, AESALGO);
-    byte[] salt = generateRandomIv();
-    IvParameterSpec ivParameterSpec = new IvParameterSpec(salt);
+    // Fresh random nonce per message. GCM breaks completely if a nonce is reused under the same key;
+    // with 96 random bits, a collision is negligible for any realistic number of tokens.
+    byte[] iv = new byte[IV_SIZE];
+    random.nextBytes(iv);
 
-    // Encrypt.
+    // Encrypt. The version byte is authenticated as AAD, so it can't be altered either.
     Cipher cipher = Cipher.getInstance(ENCRYPTION_TRANSFORM);
-    cipher.init(Cipher.ENCRYPT_MODE, secretKeySpec, ivParameterSpec);
-    byte[] encrypted = cipher.doFinal(plaintextBytes);
+    cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(encryptionKey, AESALGO), new GCMParameterSpec(TAG_BITS, iv));
+    cipher.updateAAD(new byte[]{FORMAT_VERSION});
+    byte[] encrypted = cipher.doFinal(compress(plaintextBytes));
 
-    // Combine IV and encrypted part.
-    byte[] encryptedIVAndText = new byte[IV_SIZE + encrypted.length];
-    System.arraycopy(salt, 0, encryptedIVAndText, 0, IV_SIZE);
-    System.arraycopy(encrypted, 0, encryptedIVAndText, IV_SIZE, encrypted.length);
+    // Combine version, IV and ciphertext (the tag is appended to the ciphertext by GCM).
+    byte[] result = new byte[1 + IV_SIZE + encrypted.length];
+    result[0] = FORMAT_VERSION;
+    System.arraycopy(iv, 0, result, 1, IV_SIZE);
+    System.arraycopy(encrypted, 0, result, 1 + IV_SIZE, encrypted.length);
 
-    return Base64.getEncoder().encodeToString(encryptedIVAndText);
-  }
-
-  private byte[] compress(final byte[] data) {
-    byte[] output = new byte[data.length * 2];
-    Deflater compressor = new Deflater();
-    compressor.setInput(data);
-    compressor.finish();
-    int compressedDataLength = compressor.deflate(output);
-    compressor.end();
-
-    return Arrays.copyOf(output, compressedDataLength);
+    return Base64.getEncoder().encodeToString(result);
   }
 
   /**
-   * Decrypt a byte array of ciphertext and decrypt it using AES/CBC/PKCS5PADDING.
+   * Deflate the given data. Loops until done, so the output may exceed any fixed-size buffer.
+   */
+  private static byte[] compress(final byte[] data) {
+    Deflater compressor = new Deflater();
+    compressor.setInput(data);
+    compressor.finish();
+
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    byte[] buffer = new byte[4096];
+    while (!compressor.finished())
+      out.write(buffer, 0, compressor.deflate(buffer));
+    compressor.end();
+
+    return out.toByteArray();
+  }
+
+  /**
+   * Decrypt and decompress a ciphertext produced by {@link #encrypt(String)}. Every malformed,
+   * tampered or foreign ciphertext fails with the same exception type.
    *
    * @param ciphertext the ciphertext
    * @return the plaintext
-   * @throws GeneralSecurityException on any crypto-related failure
+   * @throws GeneralSecurityException if the ciphertext is malformed or not authentic
    */
   private String decrypt(final String ciphertext) throws GeneralSecurityException {
-    Key secretKeySpec = new SecretKeySpec(keyBytes, AESALGO);
-
-    byte[] ciphertextBytes = Base64.getDecoder().decode(ciphertext);
-
-    // Extract IV.
-    byte[] iv = new byte[IV_SIZE];
-    System.arraycopy(ciphertextBytes, 0, iv, 0, iv.length);
-    IvParameterSpec ivParameterSpec = new IvParameterSpec(iv);
-
-    // Extract encrypted part.
-    int encryptedSize = ciphertextBytes.length - IV_SIZE;
-    byte[] encryptedBytes = new byte[encryptedSize];
-    System.arraycopy(ciphertextBytes, IV_SIZE, encryptedBytes, 0, encryptedSize);
-
-    // Decrypt.
-    Cipher cipherDecrypt = Cipher.getInstance(ENCRYPTION_TRANSFORM);
-    cipherDecrypt.init(Cipher.DECRYPT_MODE, secretKeySpec, ivParameterSpec);
-    byte[] decrypted = cipherDecrypt.doFinal(encryptedBytes);
-
-    return new String(decompress(decrypted), StandardCharsets.UTF_8);
-  }
-
-  private byte[] decompress(final byte[] data) {
-    Inflater decompresser = new Inflater();
-    decompresser.setInput(data);
-
-    int chunkSize = data.length;
-    int decompressed = 0;
-    byte[] result = new byte[data.length];
-
     try {
-      while (true) {
-        int resultLength = decompresser.inflate(result, decompressed, chunkSize);
-        decompressed += resultLength;
-        if (resultLength < chunkSize) {
-          decompresser.end();
-          break;
-        }
+      // Reject what can't be a current-format token: too short for version, IV and tag, or a
+      // different version (e.g. a CBC token issued before 2.5.0).
+      byte[] raw = Base64.getDecoder().decode(ciphertext);
+      if (raw.length < 1 + IV_SIZE + TAG_BITS / 8 || raw[0] != FORMAT_VERSION)
+        throw new GeneralSecurityException("Invalid ciphertext");
 
-        result = Arrays.copyOf(result, result.length * 2);
-      }
-    } catch (DataFormatException e) {
-      throw new IllegalArgumentException("Invalid encrypted data", e);
+      // Decrypt and verify the tag. doFinal() throws AEADBadTagException for any modification
+      // and releases no plaintext in that case, so nothing below ever sees unauthenticated data.
+      Cipher cipher = Cipher.getInstance(ENCRYPTION_TRANSFORM);
+      cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(encryptionKey, AESALGO),
+          new GCMParameterSpec(TAG_BITS, raw, 1, IV_SIZE));
+      cipher.updateAAD(raw, 0, 1);
+      byte[] decrypted = cipher.doFinal(raw, 1 + IV_SIZE, raw.length - 1 - IV_SIZE);
+
+      return new String(decompress(decrypted), StandardCharsets.UTF_8);
+    } catch (GeneralSecurityException e) {
+      throw e;
+    } catch (RuntimeException | DataFormatException e) {
+      // Malformed Base64, bad lengths etc. must not escape as a different exception type: callers
+      // map exception types to responses, and different responses per failure act as an oracle.
+      throw new GeneralSecurityException("Invalid ciphertext", e);
     }
-
-    return Arrays.copyOf(result, decompressed);
   }
 
-  private ZonedDateTime getExpiryTime(final HttpServletRequest request) {
-    return parseExpiryTime(request.getParameter(SharedSecretCryptoKit.EXPIRES));
+  /**
+   * Inflate the given data, stopping at {@link #MAX_PLAINTEXT_SIZE}. Data is authenticated before
+   * it gets here; the cap is defence in depth against a decompression bomb.
+   *
+   * @param data the deflated data
+   * @return the inflated data
+   * @throws DataFormatException if the data is corrupt, truncated or inflates beyond the cap
+   */
+  private static byte[] decompress(final byte[] data) throws DataFormatException {
+    Inflater inflater = new Inflater();
+    try {
+      inflater.setInput(data);
+
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      byte[] buffer = new byte[4096];
+      while (!inflater.finished()) {
+        int n = inflater.inflate(buffer);
+        // No progress and more input or a dictionary needed: the stream ends prematurely. Without
+        // this check, the loop would spin forever.
+        if (n == 0 && (inflater.needsInput() || inflater.needsDictionary()))
+          throw new DataFormatException("Truncated data");
+        out.write(buffer, 0, n);
+        if (out.size() > MAX_PLAINTEXT_SIZE)
+          throw new DataFormatException("Decompressed data exceeds " + MAX_PLAINTEXT_SIZE + " bytes");
+      }
+
+      return out.toByteArray();
+    } finally {
+      inflater.end();
+    }
   }
 
   // Visible for testing
@@ -213,17 +274,6 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
   // Visible for testing
   public String encodeExpiryTime(final ZonedDateTime expiry) {
     return pattern.format(expiry);
-  }
-
-  /**
-   * Generates a byte array with a length of 16 bytes.
-   *
-   * @return byte[] with random content
-   */
-  private byte[] generateRandomIv() {
-    byte[] iv = new byte[IV_SIZE];
-    random.nextBytes(iv);
-    return iv;
   }
 
   /*
@@ -273,19 +323,27 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
    */
   public PreSignedRequest getPreSignedRequest(final HttpServletRequest request) {
     String path = request.getRequestURL().toString();
+    String expires = request.getParameter(UrlCryptoKit.EXPIRES);
+    String encryptedCredentials = request.getParameter(UrlCryptoKit.CREDENTIAL);
 
-    PreSignedRequest psuPayload;
-
-    ZonedDateTime expiryTime = getExpiryTime(request);
+    // Every failure in here throws the same exception with the same message. A request that fails
+    // in a distinguishable way (different status code, exception or message) gives an attacker an
+    // oracle; versions before 2.5.0 had exactly that (GHSA-f49w-jq3p-j238).
     try {
-      // Decrypt Authorities
-      String encryptedCredentials = request.getParameter(UrlCryptoKit.CREDENTIAL);
+      if (null == expires || null == encryptedCredentials)
+        throw new InvalidSignatureException("The provided signature is invalid");
 
-      // Signature
-      String signature = buildSignature(path, request.getParameter(UrlCryptoKit.EXPIRES), encryptedCredentials);
+      // Verify the signature over path, expiry and encrypted credentials BEFORE decrypting
+      // anything: unauthenticated input must never reach the cipher or the inflater.
+      String signature = buildSignature(path, expires, encryptedCredentials);
+      if (!signatureMatches(signature, request.getParameter(UrlCryptoKit.SIGNATURE)))
+        throw new InvalidSignatureException("The provided signature is invalid");
 
-      String decryptedAuthentication = decrypt(encryptedCredentials);
-      String[] authentication = decryptedAuthentication.split("\n");
+      // Authentic from here on. The expiry itself is checked in validatePreSignedRequest().
+      ZonedDateTime expiryTime = parseExpiryTime(expires);
+
+      // Decrypt authorities: the first line is the username, every further line a granted authority.
+      String[] authentication = decrypt(encryptedCredentials).split("\n");
 
       String username = authentication[0];
       List<GrantedAuthority> authorities = new ArrayList<>(authentication.length - 1);
@@ -293,12 +351,19 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
         authorities.add(new SimpleGrantedAuthority(authentication[i]));
       }
 
-      psuPayload = new PreSignedRequest(expiryTime, username, signature, authorities);
-    } catch (GeneralSecurityException e) {
-      throw new InternalAuthenticationServiceException("Can't authenticate", e);
+      return new PreSignedRequest(expiryTime, username, signature, authorities);
+    } catch (GeneralSecurityException | DateTimeParseException e) {
+      throw new InvalidSignatureException("The provided signature is invalid", e);
     }
+  }
 
-    return psuPayload;
+  /**
+   * Compare signatures in constant time, so response timing doesn't reveal how many leading
+   * characters of a forged signature are correct.
+   */
+  private static boolean signatureMatches(final String expected, final String provided) {
+    return null != provided
+        && MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), provided.getBytes(StandardCharsets.UTF_8));
   }
 
   /*
@@ -313,7 +378,7 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
       throw new ExpiredException("The pre-signed URL has expired");
     }
 
-    if (!preSignedRequest.getSignature().equals(request.getParameter(UrlCryptoKit.SIGNATURE))) {
+    if (!signatureMatches(preSignedRequest.getSignature(), request.getParameter(UrlCryptoKit.SIGNATURE))) {
       throw new InvalidSignatureException("The provided signature is invalid");
     }
   }
