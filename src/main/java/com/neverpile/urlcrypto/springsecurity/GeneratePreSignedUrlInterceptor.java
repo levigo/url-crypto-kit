@@ -10,7 +10,11 @@ import jakarta.servlet.http.HttpServletResponse;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.server.PathContainer;
+import org.springframework.security.authentication.AuthenticationTrustResolver;
+import org.springframework.security.authentication.AuthenticationTrustResolverImpl;
+import org.springframework.security.authentication.InsufficientAuthenticationException;
 import org.springframework.security.core.AuthenticationException;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.HandlerInterceptor;
 
@@ -26,6 +30,8 @@ public class GeneratePreSignedUrlInterceptor implements HandlerInterceptor {
 
   @Autowired
   private UrlCryptoConfiguration config;
+
+  private final AuthenticationTrustResolver trustResolver = new AuthenticationTrustResolverImpl();
 
 
   /**
@@ -77,6 +83,11 @@ public class GeneratePreSignedUrlInterceptor implements HandlerInterceptor {
 
   private boolean generatePreSignedUrl(HttpServletRequest request, HttpServletResponse response, String requestedExpiryTime)
       throws Exception {
+    // Checked here as well as in SharedSecretCryptoKit, so that custom UrlCryptoKit implementations
+    // can't issue PSUs for anonymous users either.
+    if (!trustResolver.isAuthenticated(SecurityContextHolder.getContext().getAuthentication()))
+      throw new InsufficientAuthenticationException("A pre-signed URL can only be created by an authenticated user");
+
     Duration expiryTime = parse(requestedExpiryTime);
 
     // limit validity to configured maximum

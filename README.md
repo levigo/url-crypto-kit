@@ -77,6 +77,11 @@ https://myhost:1337/controller/path/example/path/42?X-NPE-PSU-Duration=PT1H
 The formats accepted are based on the ISO-8601 duration format `PnDTnHnMn.nS`.  
 The request with the added PSU parameter has to be authenticated, because the current user authentication will be used 
 in the resulting PSU.  
+This is enforced: a request from an anonymous user, for example on an endpoint that permits everyone, does not create a 
+PSU. It is rejected as unauthenticated; the response is whatever your security configuration sends for that, usually 401. 
+PSUs that older versions issued for Spring Security's anonymous user (principal `anonymousUser`, or `ROLE_ANONYMOUS` as 
+the only authority) are rejected. If your application configures another anonymous principal name and other anonymous 
+authorities, rotate the secret key to invalidate such PSUs.  
 The endpoint will return a PSU as plain text and will not execute its own functionality.  
 __example result:__  
 ```http request

@@ -17,6 +17,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +38,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.authentication.AuthenticationTrustResolver;
+import org.springframework.security.authentication.AuthenticationTrustResolverImpl;
+import org.springframework.security.authentication.InsufficientAuthenticationException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -71,12 +75,20 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
   /** Size of each derived key: AES-256 and a 256-bit HMAC-SHA256 key. */
   private static final int KEY_SIZE = 32;
 
+  /** Default principal name of Spring Security's anonymous user. */
+  static final String ANONYMOUS_PRINCIPAL = "anonymousUser";
+
+  /** Default authority of Spring Security's anonymous user. */
+  static final String ANONYMOUS_AUTHORITY = "ROLE_ANONYMOUS";
+
   /** Upper bound for plaintext size, before compression and after decompression. */
   static final int MAX_PLAINTEXT_SIZE = 1024 * 1024;
 
   private final DateTimeFormatter pattern = DateTimeFormatter.ofPattern(DATE_PATTERN).withZone(ZoneOffset.UTC);
 
   private final SecureRandom random = new SecureRandom();
+
+  private final AuthenticationTrustResolver trustResolver = new AuthenticationTrustResolverImpl();
 
   @Autowired
   private UrlCryptoConfiguration configuration;
@@ -288,9 +300,15 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
     ZonedDateTime expiryTime = from(validityDuration.addTo(now(ZoneOffset.UTC)));
     String expiresAt = encodeExpiryTime(expiryTime);
 
-    // Encrypt Authorities
+    // Only a real, authenticated user may create a PSU. On a permitAll endpoint Spring Security puts
+    // an AnonymousAuthenticationToken into the context. Without this check anyone could create a PSU
+    // there, and the PSU would later be treated as an authenticated user.
     Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+    if (!trustResolver.isAuthenticated(authentication)
+        || looksAnonymous(authentication.getName(), authentication.getAuthorities()))
+      throw new InsufficientAuthenticationException("A pre-signed URL can only be created by an authenticated user");
 
+    // Encrypt Authorities
     String encodedAuthorization = encrypt(serializePrincipalAndRoles(authentication));
 
     // Build Signature
@@ -351,10 +369,28 @@ public class SharedSecretCryptoKit implements UrlCryptoKit {
         authorities.add(new SimpleGrantedAuthority(authentication[i]));
       }
 
+      // Reject PSUs created for Spring Security's anonymous user. Versions without the check in
+      // generatePreSignedUrl() issued such PSUs; this stops them from working before they expire.
+      if (looksAnonymous(username, authorities))
+        throw new InvalidSignatureException("The provided signature is invalid");
+
       return new PreSignedRequest(expiryTime, username, signature, authorities);
     } catch (GeneralSecurityException | DateTimeParseException e) {
       throw new InvalidSignatureException("The provided signature is invalid", e);
     }
+  }
+
+  /**
+   * Whether the given user looks like Spring Security's anonymous user in its default
+   * configuration: principal name {@value #ANONYMOUS_PRINCIPAL}, or {@value #ANONYMOUS_AUTHORITY}
+   * as the only authority. The same rule applies when a PSU is created and when it is used, so a
+   * PSU is never issued that would be rejected later. Applications that configured another
+   * anonymous principal name and other anonymous authorities aren't recognised here; they must
+   * rotate the secret key to invalidate PSUs that older versions issued for anonymous users.
+   */
+  static boolean looksAnonymous(final String username, final Collection<? extends GrantedAuthority> authorities) {
+    return ANONYMOUS_PRINCIPAL.equals(username)
+        || (authorities.size() == 1 && ANONYMOUS_AUTHORITY.equals(authorities.iterator().next().getAuthority()));
   }
 
   /**
